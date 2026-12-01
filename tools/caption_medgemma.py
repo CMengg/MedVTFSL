@@ -257,12 +257,55 @@ def render_caption(attrs, schema):
 
 # ── Model ────────────────────────────────────────────────────────────────────
 
+def _log(msg):
+    try:
+        from tqdm import tqdm
+        tqdm.write(msg)  # keeps progress bars intact
+    except ImportError:
+        print(msg)
+    sys.stdout.flush()
+
+
+def report_environment(torch):
+    """Print the facts that decide whether generation is fast, slow or impossible."""
+    _log(f"torch {torch.__version__}, CUDA available: {torch.cuda.is_available()}")
+    if not torch.cuda.is_available():
+        _log("WARNING: no CUDA GPU visible to PyTorch -> the model runs on CPU and each "
+             "image can take many minutes. Install a CUDA build of PyTorch "
+             "(see pytorch.org 'Get started') and check `nvidia-smi`.")
+        return
+    i = torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(i)
+    free, total = torch.cuda.mem_get_info(i)
+    _log(f"GPU {i}: {props.name}, compute capability {props.major}.{props.minor}, "
+         f"{free / 2**30:.1f} / {total / 2**30:.1f} GiB free")
+    if not torch.cuda.is_bf16_supported():
+        _log("WARNING: this GPU has no native bfloat16 (pre-Ampere, e.g. GTX 10xx/RTX 20xx/"
+             "T4). MedGemma runs in bf16, which is emulated here and much slower.")
+    if free < 10 * 2**30:
+        _log("NOTE: <10 GiB free; the bf16 4B model needs ~9 GiB plus activations. Layers "
+             "that do not fit are offloaded to CPU/disk, which is extremely slow. "
+             "Use --quantize (needs ~4 GiB) and/or --batch-size 1.")
+
+
+def report_placement(model):
+    dmap = getattr(model, "hf_device_map", None) or {}
+    where = collections.Counter(str(v) for v in dmap.values())
+    _log(f"Model placement: {dict(where) or str(model.device)}")
+    if any(d in ("cpu", "disk") for d in where):
+        _log("WARNING: part of the model is offloaded to CPU/disk because it does not fit "
+             "in GPU memory -> generation will be extremely slow. Re-run with --quantize, "
+             "close other GPU programs, or use a larger GPU.")
+
+
 class Captioner:
     def __init__(self, model_id, quantize):
         import torch
         from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
 
         self.torch = torch
+        self.log_timing = False
+        report_environment(torch)
         qcfg = None
         if quantize:
             qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
@@ -273,6 +316,7 @@ class Captioner:
         self.processor = AutoProcessor.from_pretrained(model_id)
         self.processor.tokenizer.padding_side = "left"
         self.image_token_id = getattr(self.processor, "image_token_id", None)
+        report_placement(self.model)
 
     def _messages(self, prompt):
         return [
@@ -281,8 +325,11 @@ class Captioner:
                                          {"type": "text", "text": prompt}]},
         ]
 
-    def generate(self, images, prompts, max_new_tokens, sample=False, temperature=0.4):
+    def generate(self, images, prompts, max_new_tokens, sample=False, temperature=0.4,
+                 streamer=None):
+        import time
         torch = self.torch
+        t0 = time.time()
         texts = [self.processor.apply_chat_template(self._messages(p), tokenize=False,
                                                     add_generation_prompt=True)
                  for p in prompts]
@@ -301,9 +348,19 @@ class Captioner:
         gen_kwargs = dict(max_new_tokens=max_new_tokens, do_sample=sample)
         if sample:
             gen_kwargs.update(temperature=temperature, top_p=0.9)
+        if streamer is not None:
+            gen_kwargs["streamer"] = streamer
         input_len = inputs["input_ids"].shape[-1]
+        if self.log_timing:
+            _log(f"  generate: {len(images)} image(s), {input_len} prompt tokens, "
+                 f"up to {max_new_tokens} new tokens{' (sampled retry)' if sample else ''} ...")
         with torch.inference_mode():
             out = self.model.generate(**inputs, **gen_kwargs)
+        if self.log_timing:
+            dt = time.time() - t0
+            n_new = out.shape[-1] - input_len
+            _log(f"  generate: done in {dt:.1f}s ({n_new} new tokens, "
+                 f"{n_new * len(images) / max(dt, 1e-6):.1f} tok/s over the batch)")
         return self.processor.batch_decode(out[:, input_len:], skip_special_tokens=True)
 
     def describe(self, images, prompt, schema, max_new_tokens, retries):
@@ -476,6 +533,23 @@ def run_sanity(args, schema, prompt, cap):
     print(f"Details -> {path}")
 
 
+def run_smoke(args, schema, prompt, cap):
+    """One image, tokens streamed live: shows immediately whether the model is
+    generating, how fast, and what it outputs."""
+    from transformers import TextStreamer
+    f = list_images(args.image_path, args.split)[0]
+    img = load_image(os.path.join(args.image_path, f[0]), args.mask_path)
+    _log(f"Smoke test on {f[0]} - tokens should start appearing within seconds:\n")
+    streamer = TextStreamer(cap.processor.tokenizer, skip_prompt=True,
+                            skip_special_tokens=True)
+    cap.log_timing = True
+    raw = cap.generate([img], [prompt], args.max_new_tokens, streamer=streamer)[0]
+    attrs, errors = normalise(extract_json(raw), schema)
+    _log(f"\nparsed OK: {not errors}" + (f" | errors: {errors}" if errors else ""))
+    if attrs:
+        _log("caption: " + render_caption(attrs, schema))
+
+
 def run_dry(args, schema, prompt):
     print("=== SYSTEM ===\n" + SYSTEM_PROMPT + "\n\n=== PROMPT (same for every image) ===\n" + prompt)
     files = list_images(args.image_path, None, required=False)
@@ -504,6 +578,8 @@ def parse_args(argv=None):
     g.add_argument("--dry-run", action="store_true", help="print prompt and file stats; no model")
     g.add_argument("--sanity-check", type=int, metavar="N", default=0,
                    help="run the real/black/other-image test on N images and exit")
+    g.add_argument("--smoke-test", action="store_true",
+                   help="caption ONE image with live token streaming and timing, then exit")
     return p.parse_args(argv)
 
 
@@ -520,7 +596,10 @@ def main(argv=None):
     print(f"Loading {args.model_id} ...", flush=True)
     cap = Captioner(args.model_id, args.quantize)
     print(f"Model loaded on {cap.model.device}", flush=True)
+    if args.smoke_test:
+        return run_smoke(args, schema, prompt, cap)
     if args.sanity_check:
+        cap.log_timing = True  # each image = 3 generations (+ retries); show each one
         return run_sanity(args, schema, prompt, cap)
     return run_caption(args, schema, prompt, cap)
 
