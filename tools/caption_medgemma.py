@@ -325,12 +325,23 @@ class Captioner:
 
 # ── Modes ────────────────────────────────────────────────────────────────────
 
-def list_images(image_path, split=None):
+def list_images(image_path, split=None, required=True):
+    if not os.path.isdir(image_path):
+        raise SystemExit(f"--image-path {image_path!r} is not a directory")
+    names = sorted(os.listdir(image_path))
     files = []
-    for f in sorted(os.listdir(image_path)):
+    for f in names:
         p = parse_filename(f)
         if p and (split is None or p[0] == split):
             files.append((f, *p))
+    if required and not files:
+        sample = names[:5]
+        splits = collections.Counter(p[0] for p in map(parse_filename, names) if p)
+        raise SystemExit(
+            f"No images matching '<split><index>_<label>.png' with split={split!r} in "
+            f"{image_path!r}.\n  {len(names)} entries in folder, e.g. {sample}\n"
+            f"  parseable images per split: {dict(splits) or 'none'}")
+    print(f"Found {len(files)} images (split={split!r}) in {image_path}", flush=True)
     return files
 
 
@@ -391,14 +402,22 @@ def run_sanity(args, schema, prompt, cap):
     for f in files:
         by_label[f[3]].append(f)
     labels = sorted(by_label)
+    if len(labels) < 2:
+        raise SystemExit(f"Sanity check needs >=2 classes in split {args.split!r}; found {labels}")
     picks = []
     while len(picks) < args.sanity_check:  # stratified round-robin over labels
         for lab in labels:
-            if len(picks) < args.sanity_check and by_label[lab]:
+            if len(picks) < args.sanity_check:
                 picks.append(rng.choice(by_label[lab]))
 
+    os.makedirs(args.output_dir, exist_ok=True)
+    path = os.path.join(args.output_dir, f"{args.dataset}_sanity_check.json")
+    print(f"Sanity check on {len(picks)} images x 3 variants (real / black / other); "
+          f"partial results are saved to {path} after every image.", flush=True)
+
+    from tqdm import tqdm
     rows = []
-    for f in picks:
+    for i, f in enumerate(tqdm(picks, unit="img")):
         other = rng.choice([g for g in files if g[3] != f[3]])
         real = load_image(os.path.join(args.image_path, f[0]), args.mask_path)
         oth = load_image(os.path.join(args.image_path, other[0]), args.mask_path)
@@ -415,7 +434,21 @@ def run_sanity(args, schema, prompt, cap):
             "same_caption_real_other": render_caption(r_real["attributes"] or {}, schema)
             == render_caption(r_other["attributes"] or {}, schema),
             "valid": not (r_real["errors"] or r_black["errors"] or r_other["errors"]),
+            "errors": {"real": r_real["errors"], "black": r_black["errors"],
+                       "other": r_other["errors"]},
+            "raw": {"real": r_real["raw"], "black": r_black["raw"], "other": r_other["raw"]},
         })
+        r = rows[-1]
+        tqdm.write(f"[{i + 1}/{len(picks)}] {f[0]}: valid={r['valid']} "
+                   f"black_not_visible={r['black_says_not_visible']} "
+                   f"agree(real,black)={r['agree_real_black']} "
+                   f"agree(real,other)={r['agree_real_other']}")
+        if i == 0 or not r["valid"]:  # show what the model actually returned
+            tqdm.write("  raw(real): " + r_real["raw"][:400].replace("\n", " "))
+            if r["errors"]["real"]:
+                tqdm.write(f"  errors(real): {r['errors']['real']}")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump({"partial": True, "rows": rows}, fh, indent=2, ensure_ascii=False)
 
     def mean(key):
         vals = [r[key] for r in rows if r[key] is not None]
@@ -433,9 +466,10 @@ def run_sanity(args, schema, prompt, cap):
               and summary["mean_agree_real_other"] < 0.85
               and summary["identical_caption_real_other_rate"] < 0.3)
     summary["verdict"] = "PASS" if passed else "WARN: outputs may not depend on the image"
+    if summary["valid_rate"] < 0.5:
+        summary["verdict"] = ("INCONCLUSIVE: most outputs were not valid JSON; see 'raw' "
+                              "in the report (try a larger --max-new-tokens)")
 
-    os.makedirs(args.output_dir, exist_ok=True)
-    path = os.path.join(args.output_dir, f"{args.dataset}_sanity_check.json")
     with open(path, "w", encoding="utf-8") as fh:
         json.dump({"summary": summary, "rows": rows}, fh, indent=2, ensure_ascii=False)
     print(json.dumps(summary, indent=2))
@@ -444,8 +478,7 @@ def run_sanity(args, schema, prompt, cap):
 
 def run_dry(args, schema, prompt):
     print("=== SYSTEM ===\n" + SYSTEM_PROMPT + "\n\n=== PROMPT (same for every image) ===\n" + prompt)
-    files = list_images(args.image_path, None) if os.path.isdir(args.image_path) else []
-    print(f"\n{len(files)} parseable images in {args.image_path!r}")
+    files = list_images(args.image_path, None, required=False)
     print("by split:", dict(collections.Counter(f[1] for f in files)))
     print("by label:", {schema["labels"].get(k, k): v for k, v in
                         sorted(collections.Counter(f[3] for f in files).items())})
@@ -483,7 +516,10 @@ def main(argv=None):
     if args.dry_run:
         return run_dry(args, schema, prompt)
 
+    list_images(args.image_path, args.split)  # fail fast before the slow model load
+    print(f"Loading {args.model_id} ...", flush=True)
     cap = Captioner(args.model_id, args.quantize)
+    print(f"Model loaded on {cap.model.device}", flush=True)
     if args.sanity_check:
         return run_sanity(args, schema, prompt, cap)
     return run_caption(args, schema, prompt, cap)
