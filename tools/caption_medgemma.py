@@ -120,20 +120,28 @@ SYSTEM_PROMPT = (
 
 
 def build_prompt(schema):
-    lines = []
+    # Allowed values are written with JSON double quotes (json.dumps), and the
+    # template is itself valid JSON, so the model has nothing invalid to imitate.
+    rules, template = [], []
     for key, allowed in schema["fields"].items():
         if allowed[0] == "list":
-            lines.append(f'  "{key}": list of zero or more of {allowed[1:]}')
+            opts = ", ".join(json.dumps(o) for o in allowed[1:])
+            rules.append(f"- {key}: a list with zero or more of {opts}")
+            template.append(f'  "{key}": []')
         else:
-            lines.append(f'  "{key}": one of {allowed}')
+            opts = ", ".join(json.dumps(o) for o in allowed)
+            rules.append(f"- {key}: exactly one of {opts}")
+            template.append(f'  "{key}": ""')
     return (
         f"Examine this {schema['modality']}.\n"
-        "Describe only what is directly visible in THIS image. Use 'absent' when a "
+        "Describe only what is directly visible in THIS image. Use \"absent\" when a "
         "structure is not seen. Do not name a diagnosis. Do not estimate physical size.\n"
         "If no tissue or lesion is visible, set target_visible to \"no\" and use "
-        "'absent', 'none' or 'not assessable' for the other fields.\n"
-        "Answer with a single JSON object and nothing else, with these keys:\n"
-        "{\n" + "\n".join(lines) + "\n}"
+        "\"absent\", \"none\" or \"not assessable\" for the other fields.\n\n"
+        "Fields and allowed values:\n" + "\n".join(rules) + "\n\n"
+        "Fill in this JSON object and output ONLY the filled-in object: double quotes, "
+        "no comments, no markdown, no text before or after it.\n"
+        "{\n" + ",\n".join(template) + "\n}"
     )
 
 
@@ -189,15 +197,49 @@ def load_image(path, mask_dir=None):
 
 # ── Output parsing ───────────────────────────────────────────────────────────
 
-def extract_json(text):
-    text = re.sub(r"```(?:json)?", "", text)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        return None
+def _loads_lenient(s):
+    """json.loads, then common LLM slips: comments, trailing commas, single quotes."""
+    import ast
     try:
-        return json.loads(text[start:end + 1])
+        return json.loads(s)
     except json.JSONDecodeError:
+        pass
+    s = re.sub(r"//[^\n]*", "", s)               # // comments
+    s = re.sub(r",\s*([}\]])", r"\1", s)          # trailing commas
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        pass
+    try:                                          # Python-style dict: 'a': ['b']
+        py = re.sub(r"\btrue\b", "True", re.sub(r"\bfalse\b", "False",
+                    re.sub(r"\bnull\b", "None", s)))
+        obj = ast.literal_eval(py)
+        return obj if isinstance(obj, dict) else None
+    except (ValueError, SyntaxError):
         return None
+
+
+def extract_json(text):
+    """Return the first JSON-like object in a model answer, or None.
+
+    Handles code fences, text before/after the object, single quotes, comments,
+    trailing commas, and answers cut off before the closing brace."""
+    text = re.sub(r"```(?:json)?", "", text)
+    for start in [m.start() for m in re.finditer(r"\{", text)]:
+        end = text.rfind("}")
+        if end > start:
+            obj = _loads_lenient(text[start:end + 1])
+            if isinstance(obj, dict):
+                return obj
+        # Truncated: keep complete lines only and close the object.
+        body = text[start:].rstrip()
+        lines = body.split("\n")
+        while len(lines) > 1:
+            obj = _loads_lenient("\n".join(lines).rstrip().rstrip(",") + "\n}")
+            if isinstance(obj, dict):
+                return obj
+            lines.pop()
+    return None
 
 
 def _match_option(value, options):
@@ -548,6 +590,12 @@ def run_smoke(args, schema, prompt, cap):
     _log(f"\nparsed OK: {not errors}" + (f" | errors: {errors}" if errors else ""))
     if attrs:
         _log("caption: " + render_caption(attrs, schema))
+    if errors:
+        n_tok = len(cap.processor.tokenizer(raw, add_special_tokens=False)["input_ids"])
+        _log(f"\nraw output ({n_tok} tokens, {len(raw)} chars):\n{raw!r}")
+        if n_tok >= args.max_new_tokens - 2:
+            _log(f"The answer hit --max-new-tokens ({args.max_new_tokens}) and was cut off; "
+                 "re-run with e.g. --max-new-tokens 800.")
 
 
 def run_dry(args, schema, prompt):
