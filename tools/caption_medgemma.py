@@ -53,24 +53,38 @@ SCHEMAS = {
             5: "melanocytic nevi",
             6: "vascular lesions",
         },
+        # v2 after the first sanity run (30 images): the 3-way symmetry field was
+        # "asymmetric in two axes" 59/60 times -> replaced by a yes/no mirror question;
+        # streaks, veil, scale, milia, lacunae were ~always "absent" -> merged into one
+        # list; options are ordered benign -> malignant to reduce the pull towards
+        # "irregular"/"atypical".
         "fields": collections.OrderedDict([
             ("target_visible", ["yes", "no"]),
-            ("colors", ["list", "light brown", "dark brown", "black", "blue-gray",
-                        "red", "pink", "purple", "white", "yellow", "skin-colored"]),
-            ("symmetry", ["symmetric", "asymmetric in one axis",
-                          "asymmetric in two axes", "not assessable"]),
-            ("border", ["regular", "irregular", "ill-defined", "not assessable"]),
+            ("colors", ["list", "skin-colored", "light brown", "dark brown", "black",
+                        "blue-gray", "red", "pink", "purple", "white", "yellow"]),
+            ("symmetric", ["yes", "no", "not assessable"]),
+            ("border", ["regular", "ill-defined", "irregular", "not assessable"]),
             ("pigment_network", ["absent", "typical", "atypical"]),
             ("dots_globules", ["absent", "regular", "irregular"]),
-            ("streaks", ["absent", "present"]),
-            ("blue_white_veil", ["absent", "present"]),
             ("regression_structures", ["absent", "present"]),
-            ("vessels", ["absent", "arborizing", "dotted", "comma", "hairpin",
+            ("vessels", ["absent", "dotted", "comma", "hairpin", "arborizing",
                          "polymorphous", "other"]),
-            ("scale_or_keratin", ["absent", "present"]),
-            ("milia_like_cysts", ["absent", "present"]),
-            ("red_purple_lacunae", ["absent", "present"]),
+            ("other_structures", ["list", "streaks", "blue-white veil", "scale or keratin",
+                                  "milia-like cysts", "red-purple lacunae"]),
         ]),
+        "field_notes": {
+            "symmetric": "yes if the lesion would look roughly the same in shape AND color "
+                         "when mirrored along both of its main axes",
+            "border": "regular = smooth, sharp outline; ill-defined = fades into the skin; "
+                      "irregular = notched or jagged outline",
+            "other_structures": "list only structures you clearly see; [] if none",
+        },
+        # Words the model uses that are not in the vocabulary.
+        "synonyms": {
+            "colors": {"brown": "light brown", "tan": "light brown", "grey": "blue-gray",
+                       "gray": "blue-gray", "blue": "blue-gray", "flesh-colored": "skin-colored",
+                       "flesh": "skin-colored"},
+        },
     },
     "pathmnist": {
         "modality": "H&E-stained colorectal histology image patch",
@@ -123,14 +137,16 @@ def build_prompt(schema):
     # Allowed values are written with JSON double quotes (json.dumps), and the
     # template is itself valid JSON, so the model has nothing invalid to imitate.
     rules, template = [], []
+    notes = schema.get("field_notes", {})
     for key, allowed in schema["fields"].items():
+        note = f" ({notes[key]})" if key in notes else ""
         if allowed[0] == "list":
             opts = ", ".join(json.dumps(o) for o in allowed[1:])
-            rules.append(f"- {key}: a list with zero or more of {opts}")
+            rules.append(f"- {key}: a list with zero or more of {opts}{note}")
             template.append(f'  "{key}": []')
         else:
             opts = ", ".join(json.dumps(o) for o in allowed)
-            rules.append(f"- {key}: exactly one of {opts}")
+            rules.append(f"- {key}: exactly one of {opts}{note}")
             template.append(f'  "{key}": ""')
     return (
         f"Examine this {schema['modality']}.\n"
@@ -224,7 +240,9 @@ def extract_json(text):
 
     Handles code fences, text before/after the object, single quotes, comments,
     trailing commas, and answers cut off before the closing brace."""
+    text = re.sub(r"<unused\d+>", "", text)  # MedGemma 1.5 control tokens, e.g. <unused94>
     text = re.sub(r"```(?:json)?", "", text)
+    text = re.sub(r"^\s*json\s*(?=\{)", "", text)  # "json" label left over after the token
     for start in [m.start() for m in re.finditer(r"\{", text)]:
         end = text.rfind("}")
         if end > start:
@@ -263,20 +281,23 @@ def normalise(obj, schema):
     if not isinstance(obj, dict):
         return None, ["no JSON object"]
     lowered = {str(k).strip().lower(): v for k, v in obj.items()}
+    synonyms = schema.get("synonyms", {})
     for key, allowed in schema["fields"].items():
         if key not in lowered:
             errors.append(f"missing {key}")
             continue
         val = lowered[key]
+        syn = synonyms.get(key, {})
+        fix = lambda v: syn.get(str(v).strip().lower(), v)
         if allowed[0] == "list":
-            vals = val if isinstance(val, list) else [val]
+            vals = [fix(v) for v in (val if isinstance(val, list) else [val])]
             mapped = [_match_option(v, allowed[1:]) for v in vals]
             bad = [v for v, m in zip(vals, mapped) if m is None and str(v).strip()]
             if bad:
                 errors.append(f"{key}: invalid {bad}")
             out[key] = sorted({m for m in mapped if m}, key=allowed[1:].index)
         else:
-            m = _match_option(val, allowed)
+            m = _match_option(fix(val), allowed)
             if m is None:
                 errors.append(f"{key}: invalid {val!r}")
             else:
@@ -480,11 +501,87 @@ def run_caption(args, schema, prompt, cap):
     print(f"Done -> {out_path} ({n_err} invalid after retries)")
 
 
-def field_agreement(a, b, schema):
-    keys = [k for k in schema["fields"] if k != "target_visible"]
+def field_agreement(a, b, schema, keys=None):
+    keys = keys or [k for k in schema["fields"] if k != "target_visible"]
     if not a or not b:
         return None
     return sum(a.get(k) == b.get(k) for k in keys) / len(keys)
+
+
+def _signature(attrs):
+    """Answer content without target_visible (which models tend to answer 'yes')."""
+    return json.dumps({k: v for k, v in (attrs or {}).items() if k != "target_visible"},
+                      sort_keys=True)
+
+
+def summarize_sanity(rows, schema, constant_share=0.9):
+    """Decide whether answers depend on the image.
+
+    v1 required target_visible == "no" for black images and averaged agreement over
+    all fields. In the first real run MedGemma always answered target_visible "yes"
+    yet gave black images a distinct answer, and near-constant fields ("absent" for
+    almost every image) inflated agreement. v2 therefore checks that the black-image
+    answer differs from real-image answers, and measures agreement only on fields
+    that actually vary across real images.
+    """
+    def mean(vals):
+        vals = [v for v in vals if v is not None]
+        return sum(vals) / len(vals) if vals else float("nan")
+
+    reals = [r["real"] for r in rows if r["real"]] + \
+            [r["other_attrs"] for r in rows if r["other_attrs"]]
+    fields = [k for k in schema["fields"] if k != "target_visible"]
+    field_top_share = {}
+    for k in fields:
+        c = collections.Counter(json.dumps(x.get(k), sort_keys=True) for x in reals)
+        field_top_share[k] = (round(c.most_common(1)[0][1] / len(reals), 2) if reals else None)
+    informative = [k for k, s in field_top_share.items() if s is not None and s < constant_share]
+    keys = informative if len(informative) >= 2 else fields
+
+    real_sigs = {_signature(x) for x in reals}
+    black_in_real = [(_signature(r["black"]) in real_sigs) if r["black"] else None for r in rows]
+    for r in rows:  # informative-field agreement per row, kept in the report
+        r["agree_real_other_informative"] = field_agreement(r["real"], r["other_attrs"], schema, keys)
+        r["agree_real_black_informative"] = field_agreement(r["real"], r["black"], schema, keys)
+
+    errors = collections.Counter(e.split(":")[0] for r in rows
+                                 for errs in r.get("errors", {}).values() for e in errs)
+    s = {
+        "n": len(rows),
+        "valid_rate": mean([r["valid"] for r in rows]),
+        "black_differs_from_real_rate": mean([r["black_differs_from_real"] for r in rows]),
+        "black_matches_any_real_answer_rate": mean(black_in_real),
+        "black_not_visible_rate": mean([r["black_says_not_visible"] for r in rows]),
+        "identical_caption_real_other_rate": mean([r["same_caption_real_other"] for r in rows]),
+        "informative_fields": informative,
+        "near_constant_fields": [k for k in fields if k not in informative],
+        "field_top_value_share": field_top_share,
+        "mean_agree_real_other_informative": mean([r["agree_real_other_informative"] for r in rows]),
+        "mean_agree_real_black_informative": mean([r["agree_real_black_informative"] for r in rows]),
+        "mean_agree_real_other_all_fields": mean([r["agree_real_other"] for r in rows]),
+        "error_counts_by_field": dict(errors),
+    }
+    checks = {
+        "black answer differs from the real answer (>=90% of images)":
+            s["black_differs_from_real_rate"] >= 0.9,
+        "black answer never given to a real image (<=10%)":
+            s["black_matches_any_real_answer_rate"] <= 0.1,
+        "real vs other-class captions rarely identical (<30%)":
+            s["identical_caption_real_other_rate"] < 0.3,
+        "real vs other-class agreement on informative fields < 0.75":
+            s["mean_agree_real_other_informative"] < 0.75,
+    }
+    s["checks"] = {k: bool(v) for k, v in checks.items()}
+    if s["valid_rate"] < 0.5:
+        s["verdict"] = ("INCONCLUSIVE: most outputs were not valid JSON; see 'raw' in the "
+                        "report (try a larger --max-new-tokens)")
+    elif all(checks.values()):
+        s["verdict"] = "PASS: answers depend on the image"
+    else:
+        s["verdict"] = "WARN: answers may not depend on the image (see 'checks')"
+    if len(informative) < 2:
+        s["note"] = "fewer than 2 fields vary across images; agreement uses all fields"
+    return s
 
 
 def run_sanity(args, schema, prompt, cap):
@@ -528,6 +625,10 @@ def run_sanity(args, schema, prompt, cap):
             "real": r_real["attributes"], "black": r_black["attributes"],
             "other_attrs": r_other["attributes"],
             "black_says_not_visible": (r_black["attributes"] or {}).get("target_visible") == "no",
+            "black_differs_from_real": (r_real["attributes"] is not None
+                                        and r_black["attributes"] is not None
+                                        and _signature(r_real["attributes"])
+                                        != _signature(r_black["attributes"])),
             "agree_real_black": field_agreement(r_real["attributes"], r_black["attributes"], schema),
             "agree_real_other": field_agreement(r_real["attributes"], r_other["attributes"], schema),
             "same_caption_real_other": render_caption(r_real["attributes"] or {}, schema)
@@ -549,25 +650,7 @@ def run_sanity(args, schema, prompt, cap):
         with open(path, "w", encoding="utf-8") as fh:
             json.dump({"partial": True, "rows": rows}, fh, indent=2, ensure_ascii=False)
 
-    def mean(key):
-        vals = [r[key] for r in rows if r[key] is not None]
-        return sum(vals) / len(vals) if vals else float("nan")
-
-    summary = {
-        "n": len(rows),
-        "valid_rate": mean("valid"),
-        "black_not_visible_rate": mean("black_says_not_visible"),
-        "mean_agree_real_black": mean("agree_real_black"),
-        "mean_agree_real_other": mean("agree_real_other"),
-        "identical_caption_real_other_rate": mean("same_caption_real_other"),
-    }
-    passed = (summary["black_not_visible_rate"] >= 0.8
-              and summary["mean_agree_real_other"] < 0.85
-              and summary["identical_caption_real_other_rate"] < 0.3)
-    summary["verdict"] = "PASS" if passed else "WARN: outputs may not depend on the image"
-    if summary["valid_rate"] < 0.5:
-        summary["verdict"] = ("INCONCLUSIVE: most outputs were not valid JSON; see 'raw' "
-                              "in the report (try a larger --max-new-tokens)")
+    summary = summarize_sanity(rows, schema)
 
     with open(path, "w", encoding="utf-8") as fh:
         json.dump({"summary": summary, "rows": rows}, fh, indent=2, ensure_ascii=False)
