@@ -58,25 +58,28 @@ SCHEMAS = {
         # streaks, veil, scale, milia, lacunae were ~always "absent" -> merged into one
         # list; options are ordered benign -> malignant to reduce the pull towards
         # "irregular"/"atypical".
+        # v3 after the second sanity run (same 30 images): the yes/no symmetry question
+        # was "not assessable" 48/60 and never "yes" -> dropped; the model put
+        # "red-purple lacunae" under vessels on vascular lesions -> moved there;
+        # "irregular" network -> "atypical"; "not assessable" on present/absent
+        # fields is recorded as unknown instead of invalidating the answer.
         "fields": collections.OrderedDict([
             ("target_visible", ["yes", "no"]),
             ("colors", ["list", "skin-colored", "light brown", "dark brown", "black",
                         "blue-gray", "red", "pink", "purple", "white", "yellow"]),
-            ("symmetric", ["yes", "no", "not assessable"]),
             ("border", ["regular", "ill-defined", "irregular", "not assessable"]),
             ("pigment_network", ["absent", "typical", "atypical"]),
             ("dots_globules", ["absent", "regular", "irregular"]),
             ("regression_structures", ["absent", "present"]),
             ("vessels", ["absent", "dotted", "comma", "hairpin", "arborizing",
-                         "polymorphous", "other"]),
+                         "polymorphous", "red-purple lacunae", "other"]),
             ("other_structures", ["list", "streaks", "blue-white veil", "scale or keratin",
-                                  "milia-like cysts", "red-purple lacunae"]),
+                                  "milia-like cysts"]),
         ]),
         "field_notes": {
-            "symmetric": "yes if the lesion would look roughly the same in shape AND color "
-                         "when mirrored along both of its main axes",
             "border": "regular = smooth, sharp outline; ill-defined = fades into the skin; "
                       "irregular = notched or jagged outline",
+            "vessels": "red-purple lacunae = round red-purple blood-filled spaces",
             "other_structures": "list only structures you clearly see; [] if none",
         },
         # Words the model uses that are not in the vocabulary.
@@ -84,6 +87,8 @@ SCHEMAS = {
             "colors": {"brown": "light brown", "tan": "light brown", "grey": "blue-gray",
                        "gray": "blue-gray", "blue": "blue-gray", "flesh-colored": "skin-colored",
                        "flesh": "skin-colored"},
+            "pigment_network": {"irregular": "atypical", "regular": "typical"},
+            "vessels": {"lacunae": "red-purple lacunae", "red lacunae": "red-purple lacunae"},
         },
     },
     "pathmnist": {
@@ -275,6 +280,11 @@ def _match_option(value, options):
     return around[0] if len(around) == 1 else None
 
 
+UNKNOWN = "not assessable"
+UNKNOWN_VALUES = {"not assessable", "not assessed", "unknown", "cannot be assessed",
+                  "cannot assess", "indeterminate", "uncertain", "n/a", "na"}
+
+
 def normalise(obj, schema):
     """Return (attributes, errors). Attributes follow schema order and vocabulary."""
     errors, out = [], collections.OrderedDict()
@@ -298,6 +308,11 @@ def normalise(obj, schema):
             out[key] = sorted({m for m in mapped if m}, key=allowed[1:].index)
         else:
             m = _match_option(fix(val), allowed)
+            if m is None and str(val).strip().lower() in UNKNOWN_VALUES:
+                # e.g. "not assessable" on an absent/present field: keep the answer,
+                # record the field as unknown (not offered in the prompt on purpose,
+                # so it does not become a default).
+                m = UNKNOWN
             if m is None:
                 errors.append(f"{key}: invalid {val!r}")
             else:
@@ -560,6 +575,10 @@ def summarize_sanity(rows, schema, constant_share=0.9):
         "mean_agree_real_black_informative": mean([r["agree_real_black_informative"] for r in rows]),
         "mean_agree_real_other_all_fields": mean([r["agree_real_other"] for r in rows]),
         "error_counts_by_field": dict(errors),
+        "unknown_counts_by_field": {  # "not assessable" on fields that do not offer it
+            k: n for k in fields
+            if UNKNOWN not in schema["fields"][k]
+            and (n := sum(x.get(k) == UNKNOWN for x in reals))},
     }
     checks = {
         "black answer differs from the real answer (>=90% of images)":
