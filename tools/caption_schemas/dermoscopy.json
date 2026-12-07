@@ -1,0 +1,36 @@
+{
+  "name": "dermoscopy",
+  "version": 3,
+  "modality": "dermoscopy image of a skin lesion",
+  "target": "skin lesion",
+  "description": "Dermoscopic structures of pigmented and non-pigmented skin lesions (ISIC, HAM10000, DermaMNIST).",
+  "history": [
+    "v1: 13 fields incl. 3-way symmetry and separate present/absent structures.",
+    "v2 (after sanity run 1, 30 DermaMNIST images): symmetry 'asymmetric in two axes' 59/60 -> yes/no question; rare structures merged into other_structures; options ordered benign -> malignant.",
+    "v3 (after sanity run 2): symmetry 'not assessable' 48/60, never 'yes' -> dropped; red-purple lacunae moved to vessels; network 'irregular' -> 'atypical'."
+  ],
+  "known_limitations": [
+    "MedGemma 1.5 4B never chose the benign 'present' options (regular border, typical network, regular dots) in sanity run 3; treat 'atypical'/'irregular' as 'present' unless validated against expert labels."
+  ],
+  "fields": [
+    {"name": "target_visible", "options": ["yes", "no"]},
+    {"name": "colors", "type": "list",
+     "options": ["skin-colored", "light brown", "dark brown", "black", "blue-gray", "red", "pink", "purple", "white", "yellow"]},
+    {"name": "border", "options": ["regular", "ill-defined", "irregular", "not assessable"],
+     "note": "regular = smooth, sharp outline; ill-defined = fades into the skin; irregular = notched or jagged outline"},
+    {"name": "pigment_network", "options": ["absent", "typical", "atypical"]},
+    {"name": "dots_globules", "options": ["absent", "regular", "irregular"]},
+    {"name": "regression_structures", "options": ["absent", "present"]},
+    {"name": "vessels", "options": ["absent", "dotted", "comma", "hairpin", "arborizing", "polymorphous", "red-purple lacunae", "other"],
+     "note": "red-purple lacunae = round red-purple blood-filled spaces"},
+    {"name": "other_structures", "type": "list",
+     "options": ["streaks", "blue-white veil", "scale or keratin", "milia-like cysts"],
+     "note": "list only structures you clearly see; [] if none"}
+  ],
+  "synonyms": {
+    "colors": {"brown": "light brown", "tan": "light brown", "grey": "blue-gray", "gray": "blue-gray",
+               "blue": "blue-gray", "flesh-colored": "skin-colored", "flesh": "skin-colored"},
+    "pigment_network": {"irregular": "atypical", "regular": "typical"},
+    "vessels": {"lacunae": "red-purple lacunae", "red lacunae": "red-purple lacunae"}
+  }
+}

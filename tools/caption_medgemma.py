@@ -1,33 +1,39 @@
-"""Label-free, image-grounded structured captioning of MedMNIST images with MedGemma.
+"""Label-free, image-grounded structured captioning of medical images with MedGemma.
 
-Fixes relative to the earlier train_medgemma.py:
-  * Images are actually encoded: inputs are built with the processor (text + images),
-    and every batch is checked for pixel_values and image tokens. The old code ran the
-    plain tokenizer, so the model generated text-only.
-  * The prompt is identical for every image and never contains the class label or a
-    label-dependent class list (both earlier prompt versions leaked the label).
-    A guard asserts that no label name appears in the prompt.
-  * Structured JSON output over a fixed attribute schema, validated and normalised,
-    then rendered into one fixed sentence template (stable input for a text encoder).
-  * Greedy decoding (reproducible); sampling is used only to retry invalid JSON.
-  * No hard-coded token: authenticate with `huggingface-cli login` or HF_TOKEN.
-  * Resumable output; labels are stored as metadata only.
+What it does
+  * Asks a vision-language model (MedGemma / Gemma 3 family) to fill in a fixed
+    attribute schema for each image, as JSON, validates the answer against the
+    schema's closed vocabularies and renders it into one fixed sentence template.
+  * Works for any imaging modality: attribute schemas are JSON files in
+    tools/caption_schemas/ (dermoscopy, histopathology_he, abdominal_ct, chest_xray,
+    generic), or your own file via --schema path/to/schema.json.
+  * Works for common dataset layouts (--layout, auto-detected by default):
+      medmnist     <root>/<split><index>_<label>.png      e.g. train123_5.png
+      imagefolder  <root>/<class>/*.png  or  <root>/<split>/<class>/*.png
+                   (e.g. VT-FSL's /dataset/<name>/base|val|novel/<class>/)
+      csv          a manifest with path[,label][,split] columns (--csv)
+      flat         <root>/*.png without labels
+  * Dataset presets (tools/caption_schemas/presets.json) pick schema, modality text,
+    layout and class names for MedMNIST datasets and the BSCD-FSL ISIC / ChestX sets.
 
-Filenames are expected as <split><index>_<label>.png, e.g. train123_5.png.
+Guarantees
+  * Images are actually encoded (processor with images; checked every batch).
+  * The prompt is the same for every image and never contains a class name. A guard
+    refuses to run if any known class name (from the preset, --label-names, or the
+    discovered folder/CSV labels) appears in the prompt.
+  * Greedy decoding (reproducible); sampling only to retry invalid JSON.
+  * No hard-coded token: use `hf auth login` or the HF_TOKEN environment variable.
 
 Usage
------
-  # 1) Check the prompt and parsing without loading the model
-  python tools/caption_medgemma.py --image-path D:/Dataset/medmnist/dermamnist_224 --dry-run
-
-  # 2) Sanity check: does the output actually depend on the image?
-  python tools/caption_medgemma.py --image-path ... --sanity-check 30
-
-  # 3) Caption a split (repeat for val/test; prompts never use labels)
-  python tools/caption_medgemma.py --image-path ... --split train --output-dir out
+  python tools/caption_medgemma.py --list
+  python tools/caption_medgemma.py --dataset dermamnist --image-path D:/Dataset/medmnist/dermamnist_224 --dry-run
+  python tools/caption_medgemma.py --dataset dermamnist --image-path ... --sanity-check 30
+  python tools/caption_medgemma.py --dataset chestx --image-path /dataset/ChestX --split novel
+  python tools/caption_medgemma.py --schema generic --modality "retinal fundus photograph" --image-path ./fundus
 """
 import argparse
 import collections
+import csv
 import json
 import os
 import random
@@ -36,106 +42,85 @@ import sys
 
 from PIL import Image
 
-# ── Attribute schemas ────────────────────────────────────────────────────────
-# Every schema has `target_visible` so a blank/black image has a correct answer
-# ("no"). Values are closed vocabularies so outputs are comparable across images.
-# Schema text must not contain any class-label name (checked at runtime).
-
-SCHEMAS = {
-    "dermamnist": {
-        "modality": "dermoscopy image of a skin lesion",
-        "labels": {
-            0: "actinic keratoses and intraepithelial carcinoma",
-            1: "basal cell carcinoma",
-            2: "benign keratosis-like lesions",
-            3: "dermatofibroma",
-            4: "melanoma",
-            5: "melanocytic nevi",
-            6: "vascular lesions",
-        },
-        # v2 after the first sanity run (30 images): the 3-way symmetry field was
-        # "asymmetric in two axes" 59/60 times -> replaced by a yes/no mirror question;
-        # streaks, veil, scale, milia, lacunae were ~always "absent" -> merged into one
-        # list; options are ordered benign -> malignant to reduce the pull towards
-        # "irregular"/"atypical".
-        # v3 after the second sanity run (same 30 images): the yes/no symmetry question
-        # was "not assessable" 48/60 and never "yes" -> dropped; the model put
-        # "red-purple lacunae" under vessels on vascular lesions -> moved there;
-        # "irregular" network -> "atypical"; "not assessable" on present/absent
-        # fields is recorded as unknown instead of invalidating the answer.
-        "fields": collections.OrderedDict([
-            ("target_visible", ["yes", "no"]),
-            ("colors", ["list", "skin-colored", "light brown", "dark brown", "black",
-                        "blue-gray", "red", "pink", "purple", "white", "yellow"]),
-            ("border", ["regular", "ill-defined", "irregular", "not assessable"]),
-            ("pigment_network", ["absent", "typical", "atypical"]),
-            ("dots_globules", ["absent", "regular", "irregular"]),
-            ("regression_structures", ["absent", "present"]),
-            ("vessels", ["absent", "dotted", "comma", "hairpin", "arborizing",
-                         "polymorphous", "red-purple lacunae", "other"]),
-            ("other_structures", ["list", "streaks", "blue-white veil", "scale or keratin",
-                                  "milia-like cysts"]),
-        ]),
-        "field_notes": {
-            "border": "regular = smooth, sharp outline; ill-defined = fades into the skin; "
-                      "irregular = notched or jagged outline",
-            "vessels": "red-purple lacunae = round red-purple blood-filled spaces",
-            "other_structures": "list only structures you clearly see; [] if none",
-        },
-        # Words the model uses that are not in the vocabulary.
-        "synonyms": {
-            "colors": {"brown": "light brown", "tan": "light brown", "grey": "blue-gray",
-                       "gray": "blue-gray", "blue": "blue-gray", "flesh-colored": "skin-colored",
-                       "flesh": "skin-colored"},
-            "pigment_network": {"irregular": "atypical", "regular": "typical"},
-            "vessels": {"lacunae": "red-purple lacunae", "red lacunae": "red-purple lacunae"},
-        },
-    },
-    "pathmnist": {
-        "modality": "H&E-stained colorectal histology image patch",
-        "labels": {
-            0: "adipose", 1: "background", 2: "debris", 3: "lymphocytes",
-            4: "mucus", 5: "smooth muscle", 6: "normal colon mucosa",
-            7: "cancer-associated stroma", 8: "colorectal adenocarcinoma epithelium",
-        },
-        "fields": collections.OrderedDict([
-            ("target_visible", ["yes", "no"]),
-            ("nuclear_density", ["none", "sparse", "moderate", "dense"]),
-            ("nuclear_shape", ["not visible", "small round", "elongated spindle",
-                               "large pleomorphic", "mixed"]),
-            ("architecture", ["glandular", "solid sheet", "fibrillar bundles",
-                              "large empty vacuoles", "amorphous", "no tissue"]),
-            ("staining", ["pale", "mostly eosinophilic", "mostly basophilic", "mixed"]),
-            ("extracellular_material", ["absent", "pale blue-gray amorphous",
-                                        "fragmented necrotic", "collagen fibers"]),
-            ("gland_formation", ["absent", "regular", "irregular"]),
-        ]),
-    },
-    "organamnist": {
-        "modality": "axial abdominal CT slice (grayscale)",
-        "labels": {
-            0: "bladder", 1: "femur-left", 2: "femur-right", 3: "heart",
-            4: "kidney-left", 5: "kidney-right", 6: "liver", 7: "lung-left",
-            8: "lung-right", 9: "pancreas", 10: "spleen",
-        },
-        "fields": collections.OrderedDict([
-            ("target_visible", ["yes", "no"]),
-            ("position_in_image", ["left", "right", "center", "not assessable"]),
-            ("shape", ["round or oval", "elongated", "crescent", "lobulated",
-                       "irregular", "not assessable"]),
-            ("margins", ["smooth", "lobulated", "ill-defined", "not assessable"]),
-            ("attenuation", ["air-like dark", "fluid-like", "soft tissue",
-                             "bright bone-like", "mixed"]),
-            ("internal_texture", ["homogeneous", "heterogeneous", "contains air",
-                                  "contains bright cortex"]),
-        ]),
-    },
-}
+SCHEMA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "caption_schemas")
+PRESETS_FILE = os.path.join(SCHEMA_DIR, "presets.json")
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 
 SYSTEM_PROMPT = (
     "You are a careful medical image annotator. You report only what is visible in "
     "the image, using exactly the allowed values. You never guess a diagnosis."
 )
+
+# ── Schemas ──────────────────────────────────────────────────────────────────
+# Internal form: fields = OrderedDict(name -> options), where a list field's
+# options start with the marker "list". Every schema should have a
+# `target_visible` field so a blank image has a correct answer ("no").
+
+
+def available_schemas():
+    return sorted(os.path.splitext(f)[0] for f in os.listdir(SCHEMA_DIR)
+                  if f.endswith(".json") and f != "presets.json")
+
+
+def load_schema(name_or_path):
+    path = name_or_path
+    if not os.path.isfile(path):
+        path = os.path.join(SCHEMA_DIR, name_or_path + ".json")
+    if not os.path.isfile(path):
+        raise SystemExit(f"Unknown schema {name_or_path!r}. Built-in: {available_schemas()} "
+                         "(or pass a path to your own schema .json)")
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+    return compile_schema(raw, source=path)
+
+
+def compile_schema(raw, source="<schema>"):
+    """Validate a schema dict (file format) and convert it to the internal form."""
+    def bad(msg):
+        raise SystemExit(f"Invalid schema {source}: {msg}")
+
+    for key in ("name", "modality", "fields"):
+        if key not in raw:
+            bad(f"missing '{key}'")
+    fields, notes = collections.OrderedDict(), {}
+    for f in raw["fields"]:
+        name, opts = f.get("name"), f.get("options")
+        if not name or not isinstance(opts, list) or not opts:
+            bad(f"each field needs a 'name' and a non-empty 'options' list: {f}")
+        if name in fields:
+            bad(f"duplicate field {name!r}")
+        opts = [str(o).strip().lower() for o in opts]
+        if "list" in opts:
+            bad(f"field {name!r}: 'list' is reserved; use \"type\": \"list\"")
+        if len(set(opts)) != len(opts):
+            bad(f"field {name!r} has duplicate options")
+        ftype = f.get("type", "single")
+        if ftype not in ("single", "list"):
+            bad(f"field {name!r}: type must be 'single' or 'list'")
+        fields[name] = (["list"] + opts) if ftype == "list" else opts
+        if f.get("note"):
+            notes[name] = f["note"]
+    synonyms = {}
+    for fname, mapping in raw.get("synonyms", {}).items():
+        if fname not in fields:
+            bad(f"synonyms for unknown field {fname!r}")
+        valid = [o for o in fields[fname] if o != "list"]
+        for src, dst in mapping.items():
+            if dst not in valid:
+                bad(f"synonym {src!r} -> {dst!r}: {dst!r} is not an option of {fname!r}")
+        synonyms[fname] = {k.lower(): v for k, v in mapping.items()}
+    return {
+        "name": raw["name"], "version": raw.get("version", 1),
+        "modality": raw["modality"], "target": raw.get("target", "structure of interest"),
+        "description": raw.get("description", ""),
+        "fields": fields, "field_notes": notes, "synonyms": synonyms,
+        "source": source,
+    }
+
+
+def load_presets():
+    with open(PRESETS_FILE, encoding="utf-8") as fh:
+        return {k: v for k, v in json.load(fh).items() if not k.startswith("_")}
 
 
 def build_prompt(schema):
@@ -153,12 +138,15 @@ def build_prompt(schema):
             opts = ", ".join(json.dumps(o) for o in allowed)
             rules.append(f"- {key}: exactly one of {opts}{note}")
             template.append(f'  "{key}": ""')
+    empty_rule = ""
+    if "target_visible" in schema["fields"]:
+        empty_rule = (f"If no {schema['target']} is visible, set target_visible to \"no\" and "
+                      "use \"absent\", \"none\" or \"not assessable\" for the other fields.\n")
     return (
         f"Examine this {schema['modality']}.\n"
         "Describe only what is directly visible in THIS image. Use \"absent\" when a "
         "structure is not seen. Do not name a diagnosis. Do not estimate physical size.\n"
-        "If no tissue or lesion is visible, set target_visible to \"no\" and use "
-        "\"absent\", \"none\" or \"not assessable\" for the other fields.\n\n"
+        + empty_rule + "\n"
         "Fields and allowed values:\n" + "\n".join(rules) + "\n\n"
         "Fill in this JSON object and output ONLY the filled-in object: double quotes, "
         "no comments, no markdown, no text before or after it.\n"
@@ -166,24 +154,155 @@ def build_prompt(schema):
     )
 
 
-def assert_no_label_leak(prompt, schema):
-    low = prompt.lower()
-    leaked = [name for name in schema["labels"].values() if name.lower() in low]
+# ── Label-leak guard ─────────────────────────────────────────────────────────
+
+_ID_LIKE = re.compile(r"^(\d+|n\d{8}|[a-z]?\d+)$", re.I)  # numeric ids, WordNet ids
+
+
+def leak_terms(label_names, records):
+    """Class names that must not appear in the prompt."""
+    terms = set(label_names.values())
+    for r in records:
+        terms.update(t for t in (r.label, r.label_id) if t)
+    out = set()
+    for t in terms:
+        t = str(t).strip()
+        if len(t) < 3 or _ID_LIKE.match(t):
+            continue
+        out.add(t.lower())
+        out.add(re.sub(r"[_]+", " ", t).lower())
+    return sorted(out)
+
+
+def find_label_leaks(text, terms):
+    low = text.lower()
+    return [t for t in terms if re.search(r"(?<![a-z])" + re.escape(t) + r"(?![a-z])", low)]
+
+
+def assert_no_label_leak(prompt, schema_or_terms):
+    """Back-compatible helper: accepts a schema with 'labels' or a list of terms."""
+    terms = schema_or_terms
+    if isinstance(schema_or_terms, dict):
+        terms = [str(v).lower() for v in schema_or_terms.get("labels", {}).values()]
+    leaked = find_label_leaks(prompt, terms)
     if leaked:
         raise ValueError(f"Prompt contains class-label names {leaked}; remove them.")
 
 
-# ── Filenames ────────────────────────────────────────────────────────────────
+# ── Data discovery ───────────────────────────────────────────────────────────
 
-_FNAME_RE = re.compile(r"^([a-zA-Z]+)(\d+)_(\d+)$")
+Record = collections.namedtuple("Record", "rel path split label_id label")
+_MEDMNIST_RE = re.compile(r"^([a-zA-Z]+)(\d+)_(\d+)$")
 
 
 def parse_filename(filename):
-    """'train123_5.png' -> ('train', 123, 5) i.e. (split, index, label)."""
-    m = _FNAME_RE.match(os.path.splitext(os.path.basename(filename))[0])
+    """MedMNIST export name: 'train123_5.png' -> ('train', 123, 5) = (split, index, label)."""
+    m = _MEDMNIST_RE.match(os.path.splitext(os.path.basename(filename))[0])
     if not m:
         return None
     return m.group(1), int(m.group(2)), int(m.group(3))
+
+
+def _is_image(name):
+    return os.path.splitext(name)[1].lower() in IMAGE_EXTS
+
+
+def _images_under(d):
+    out = []
+    for dirpath, dirnames, filenames in os.walk(d):
+        dirnames.sort()
+        out.extend(os.path.join(dirpath, f) for f in sorted(filenames) if _is_image(f))
+    return out
+
+
+def _has_direct_images(d):
+    return any(_is_image(f) for f in os.listdir(d) if os.path.isfile(os.path.join(d, f)))
+
+
+def detect_layout(root, csv_path=None):
+    if csv_path:
+        return "csv"
+    entries = sorted(os.listdir(root))
+    imgs = [e for e in entries if os.path.isfile(os.path.join(root, e)) and _is_image(e)]
+    dirs = [e for e in entries if os.path.isdir(os.path.join(root, e))]
+    if imgs and sum(bool(parse_filename(f)) for f in imgs) >= 0.5 * len(imgs):
+        return "medmnist"
+    if dirs and any(_images_under(os.path.join(root, d)) for d in dirs[:50]):
+        return "imagefolder"
+    if imgs:
+        return "flat"
+    raise SystemExit(f"No images found in {root!r} (looked for {sorted(IMAGE_EXTS)}).")
+
+
+def discover_records(root, layout="auto", csv_path=None, csv_columns="path,label,split",
+                     label_names=None):
+    """Return (records, layout). Labels are metadata only; never used in prompts."""
+    label_names = label_names or {}
+    name_of = lambda lid: label_names.get(str(lid), str(lid)) if lid is not None else None
+    if root and not os.path.isdir(root) and layout != "csv":
+        raise SystemExit(f"--image-path {root!r} is not a directory")
+    if layout == "auto":
+        layout = detect_layout(root, csv_path)
+    recs = []
+    if layout == "medmnist":
+        for f in sorted(os.listdir(root)):
+            p = parse_filename(f)
+            if p and _is_image(f):
+                recs.append(Record(f, os.path.join(root, f), p[0], str(p[2]), name_of(p[2])))
+    elif layout == "imagefolder":
+        for d in sorted(os.listdir(root)):
+            full = os.path.join(root, d)
+            if not os.path.isdir(full):
+                continue
+            if _has_direct_images(full):                 # <root>/<class>/img
+                groups = [("all", d, full)]
+            else:                                         # <root>/<split>/<class>/img
+                groups = [(d, c, os.path.join(full, c)) for c in sorted(os.listdir(full))
+                          if os.path.isdir(os.path.join(full, c))]
+            for split, cls, cdir in groups:
+                for p in _images_under(cdir):
+                    rel = os.path.relpath(p, root).replace(os.sep, "/")
+                    recs.append(Record(rel, p, split, cls, label_names.get(cls, cls.replace("_", " "))))
+    elif layout == "csv":
+        if not csv_path:
+            raise SystemExit("--layout csv needs --csv path/to/manifest.csv")
+        cols = [c.strip() for c in csv_columns.split(",")]
+        pcol, lcol, scol = (cols + [None, None, None])[:3]
+        base = root or os.path.dirname(os.path.abspath(csv_path))
+        with open(csv_path, newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            if pcol not in (reader.fieldnames or []):
+                raise SystemExit(f"CSV {csv_path!r} has no column {pcol!r}; columns: {reader.fieldnames}")
+            for row in reader:
+                rel = row[pcol].strip()
+                path = rel if os.path.isabs(rel) else os.path.join(base, rel)
+                lid = row.get(lcol, "").strip() if lcol else ""
+                split = row.get(scol, "").strip() if scol else ""
+                recs.append(Record(rel.replace(os.sep, "/"), path, split or "all",
+                                   lid or None, name_of(lid) if lid else None))
+    elif layout == "flat":
+        for f in sorted(os.listdir(root)):
+            if _is_image(f) and os.path.isfile(os.path.join(root, f)):
+                recs.append(Record(f, os.path.join(root, f), "all", None, None))
+    else:
+        raise SystemExit(f"Unknown layout {layout!r}")
+    return recs, layout
+
+
+def select_split(records, split, root, layout):
+    if split is None:
+        sel = records
+    else:
+        sel = [r for r in records if r.split == split]
+    if not sel:
+        splits = dict(collections.Counter(r.split for r in records))
+        hint = ""
+        if layout == "medmnist" and not records:
+            hint = "\n  (medmnist layout expects files named <split><index>_<label>.png)"
+        raise SystemExit(f"No images for split={split!r} in {root!r} (layout {layout}). "
+                         f"Splits found: {splits or 'none'}{hint}")
+    print(f"Found {len(sel)} images (split={split!r}, layout={layout}) in {root}", flush=True)
+    return sel
 
 
 # ── Image preprocessing ──────────────────────────────────────────────────────
@@ -460,52 +579,36 @@ class Captioner:
 
 # ── Modes ────────────────────────────────────────────────────────────────────
 
-def list_images(image_path, split=None, required=True):
-    if not os.path.isdir(image_path):
-        raise SystemExit(f"--image-path {image_path!r} is not a directory")
-    names = sorted(os.listdir(image_path))
-    files = []
-    for f in names:
-        p = parse_filename(f)
-        if p and (split is None or p[0] == split):
-            files.append((f, *p))
-    if required and not files:
-        sample = names[:5]
-        splits = collections.Counter(p[0] for p in map(parse_filename, names) if p)
-        raise SystemExit(
-            f"No images matching '<split><index>_<label>.png' with split={split!r} in "
-            f"{image_path!r}.\n  {len(names)} entries in folder, e.g. {sample}\n"
-            f"  parseable images per split: {dict(splits) or 'none'}")
-    print(f"Found {len(files)} images (split={split!r}) in {image_path}", flush=True)
-    return files
+def _schema_tag(schema):
+    return f"{schema['name']}@v{schema['version']}"
 
 
-def run_caption(args, schema, prompt, cap):
-    files = list_images(args.image_path, args.split)
+def run_caption(args, schema, prompt, cap, records):
     os.makedirs(args.output_dir, exist_ok=True)
-    out_path = os.path.join(args.output_dir, f"{args.dataset}_{args.split}_captions.jsonl")
+    out_path = os.path.join(args.output_dir,
+                            f"{args.run_name}_{args.split or 'all'}_captions.jsonl")
     done = set()
     if os.path.exists(out_path):
         with open(out_path, encoding="utf-8") as fh:
             done = {json.loads(l)["file"] for l in fh if l.strip()}
-    todo = [f for f in files if f[0] not in done]
-    print(f"{len(files)} images in split '{args.split}', {len(done)} done, {len(todo)} to go")
+    todo = [r for r in records if r.rel not in done]
+    print(f"{len(records)} images, {len(done)} already done, {len(todo)} to go -> {out_path}")
 
     from tqdm import tqdm
     n_err = 0
     with open(out_path, "a", encoding="utf-8") as fh:
         for i in tqdm(range(0, len(todo), args.batch_size), unit="batch"):
             batch = todo[i:i + args.batch_size]
-            images = [load_image(os.path.join(args.image_path, f[0]), args.mask_path)
-                      for f in batch]
+            images = [load_image(r.path, args.mask_path) for r in batch]
             res = cap.describe(images, prompt, schema, args.max_new_tokens, args.retries)
-            for (fname, split, idx, label), r in zip(batch, res):
+            for rec_in, r in zip(batch, res):
                 ok = not r["errors"]
                 n_err += not ok
                 rec = {
-                    "file": fname, "split": split, "index": idx,
-                    "label": label,  # metadata only; never used in the prompt
-                    "label_name": schema["labels"].get(label),
+                    "file": rec_in.rel, "split": rec_in.split,
+                    "label_id": rec_in.label_id,  # metadata only; never used in the prompt
+                    "label": rec_in.label,
+                    "schema": _schema_tag(schema), "model": args.model_id,
                     "valid": ok,
                     "attributes": r["attributes"],
                     "caption": render_caption(r["attributes"] or {}, schema),
@@ -527,6 +630,22 @@ def _signature(attrs):
     """Answer content without target_visible (which models tend to answer 'yes')."""
     return json.dumps({k: v for k, v in (attrs or {}).items() if k != "target_visible"},
                       sort_keys=True)
+
+
+def per_label_field_counts(rows, schema):
+    """label -> field -> value counts, over real and other-class answers."""
+    out = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
+    for r in rows:
+        for lab, attrs in ((r.get("label"), r.get("real")), (r.get("other_label"), r.get("other_attrs"))):
+            if lab is None or not attrs:
+                continue
+            for k in schema["fields"]:
+                if k == "target_visible":
+                    continue
+                v = attrs.get(k)
+                for item in (v if isinstance(v, list) else [v]):
+                    out[lab][k][str(item)] += 1
+    return {lab: {k: dict(c.most_common()) for k, c in fs.items()} for lab, fs in sorted(out.items())}
 
 
 def summarize_sanity(rows, schema, constant_share=0.9):
@@ -563,6 +682,8 @@ def summarize_sanity(rows, schema, constant_share=0.9):
                                  for errs in r.get("errors", {}).values() for e in errs)
     s = {
         "n": len(rows),
+        "schema": _schema_tag(schema),
+        "modality": schema["modality"],
         "valid_rate": mean([r["valid"] for r in rows]),
         "black_differs_from_real_rate": mean([r["black_differs_from_real"] for r in rows]),
         "black_matches_any_real_answer_rate": mean(black_in_real),
@@ -585,9 +706,9 @@ def summarize_sanity(rows, schema, constant_share=0.9):
             s["black_differs_from_real_rate"] >= 0.9,
         "black answer never given to a real image (<=10%)":
             s["black_matches_any_real_answer_rate"] <= 0.1,
-        "real vs other-class captions rarely identical (<30%)":
+        "real vs other captions rarely identical (<30%)":
             s["identical_caption_real_other_rate"] < 0.3,
-        "real vs other-class agreement on informative fields < 0.75":
+        "real vs other agreement on informative fields < 0.75":
             s["mean_agree_real_other_informative"] < 0.75,
     }
     s["checks"] = {k: bool(v) for k, v in checks.items()}
@@ -600,47 +721,63 @@ def summarize_sanity(rows, schema, constant_share=0.9):
         s["verdict"] = "WARN: answers may not depend on the image (see 'checks')"
     if len(informative) < 2:
         s["note"] = "fewer than 2 fields vary across images; agreement uses all fields"
+    if any(r.get("label") is not None for r in rows):
+        s["per_label_field_counts"] = per_label_field_counts(rows, schema)
+    else:
+        s["note_labels"] = "no labels found: 'other' images were picked at random"
     return s
 
 
-def run_sanity(args, schema, prompt, cap):
-    """Caption each image three ways: real, all-black, and a different-class image.
+def pick_sanity_images(records, n, rng):
+    """Stratified over labels when labels exist; 'other' is from a different label
+    (or just a different image when there are no labels)."""
+    by_label = collections.defaultdict(list)
+    for r in records:
+        by_label[r.label_id].append(r)
+    labels = sorted(by_label, key=str)
+    labelled = len([l for l in labels if l is not None]) >= 2
+    if len(records) < 2:
+        raise SystemExit("Sanity check needs at least 2 images.")
+    picks = []
+    if labelled:
+        while len(picks) < n:  # stratified round-robin over labels
+            for lab in labels:
+                if len(picks) < n:
+                    picks.append(rng.choice(by_label[lab]))
+    else:
+        picks = [rng.choice(records) for _ in range(n)]
+    pairs = []
+    for r in picks:
+        pool = [g for g in records if g.label_id != r.label_id] if labelled else \
+               [g for g in records if g.rel != r.rel]
+        pairs.append((r, rng.choice(pool)))
+    return pairs
 
-    If the model truly looks at the image:
-      * black images get target_visible = "no",
-      * real-vs-other agreement is clearly below 1 and captions differ.
-    An image-blind pipeline (like the old one) gives near-identical outputs.
+
+def run_sanity(args, schema, prompt, cap, records):
+    """Caption each image three ways: real, all-black, and a different(-class) image.
+
+    If the model truly looks at the image, the black image gets an answer of its own
+    and real vs other answers differ. An image-blind pipeline gives the same answer.
     """
     rng = random.Random(args.seed)
-    files = list_images(args.image_path, args.split)
-    by_label = collections.defaultdict(list)
-    for f in files:
-        by_label[f[3]].append(f)
-    labels = sorted(by_label)
-    if len(labels) < 2:
-        raise SystemExit(f"Sanity check needs >=2 classes in split {args.split!r}; found {labels}")
-    picks = []
-    while len(picks) < args.sanity_check:  # stratified round-robin over labels
-        for lab in labels:
-            if len(picks) < args.sanity_check:
-                picks.append(rng.choice(by_label[lab]))
+    pairs = pick_sanity_images(records, args.sanity_check, rng)
 
     os.makedirs(args.output_dir, exist_ok=True)
-    path = os.path.join(args.output_dir, f"{args.dataset}_sanity_check.json")
-    print(f"Sanity check on {len(picks)} images x 3 variants (real / black / other); "
+    path = os.path.join(args.output_dir, f"{args.run_name}_sanity_check.json")
+    print(f"Sanity check on {len(pairs)} images x 3 variants (real / black / other); "
           f"partial results are saved to {path} after every image.", flush=True)
 
     from tqdm import tqdm
     rows = []
-    for i, f in enumerate(tqdm(picks, unit="img")):
-        other = rng.choice([g for g in files if g[3] != f[3]])
-        real = load_image(os.path.join(args.image_path, f[0]), args.mask_path)
-        oth = load_image(os.path.join(args.image_path, other[0]), args.mask_path)
+    for i, (f, other) in enumerate(tqdm(pairs, unit="img")):
+        real = load_image(f.path, args.mask_path)
+        oth = load_image(other.path, args.mask_path)
         black = Image.new("RGB", real.size, (0, 0, 0))
         r_real, r_black, r_other = cap.describe([real, black, oth], prompt, schema,
                                                 args.max_new_tokens, args.retries)
         rows.append({
-            "file": f[0], "other": other[0],
+            "file": f.rel, "label": f.label, "other": other.rel, "other_label": other.label,
             "real": r_real["attributes"], "black": r_black["attributes"],
             "other_attrs": r_other["attributes"],
             "black_says_not_visible": (r_black["attributes"] or {}).get("target_visible") == "no",
@@ -658,8 +795,8 @@ def run_sanity(args, schema, prompt, cap):
             "raw": {"real": r_real["raw"], "black": r_black["raw"], "other": r_other["raw"]},
         })
         r = rows[-1]
-        tqdm.write(f"[{i + 1}/{len(picks)}] {f[0]}: valid={r['valid']} "
-                   f"black_not_visible={r['black_says_not_visible']} "
+        tqdm.write(f"[{i + 1}/{len(pairs)}] {f.rel}: valid={r['valid']} "
+                   f"black_differs={r['black_differs_from_real']} "
                    f"agree(real,black)={r['agree_real_black']} "
                    f"agree(real,other)={r['agree_real_other']}")
         if i == 0 or not r["valid"]:  # show what the model actually returned
@@ -670,20 +807,22 @@ def run_sanity(args, schema, prompt, cap):
             json.dump({"partial": True, "rows": rows}, fh, indent=2, ensure_ascii=False)
 
     summary = summarize_sanity(rows, schema)
+    summary["model"] = args.model_id
 
     with open(path, "w", encoding="utf-8") as fh:
         json.dump({"summary": summary, "rows": rows}, fh, indent=2, ensure_ascii=False)
-    print(json.dumps(summary, indent=2))
-    print(f"Details -> {path}")
+    print(json.dumps({k: v for k, v in summary.items() if k != "per_label_field_counts"},
+                     indent=2))
+    print(f"Details (incl. per-label field counts) -> {path}")
 
 
-def run_smoke(args, schema, prompt, cap):
+def run_smoke(args, schema, prompt, cap, records):
     """One image, tokens streamed live: shows immediately whether the model is
     generating, how fast, and what it outputs."""
     from transformers import TextStreamer
-    f = list_images(args.image_path, args.split)[0]
-    img = load_image(os.path.join(args.image_path, f[0]), args.mask_path)
-    _log(f"Smoke test on {f[0]} - tokens should start appearing within seconds:\n")
+    f = records[0]
+    img = load_image(f.path, args.mask_path)
+    _log(f"Smoke test on {f.rel} - tokens should start appearing within seconds:\n")
     streamer = TextStreamer(cap.processor.tokenizer, skip_prompt=True,
                             skip_special_tokens=True)
     cap.log_timing = True
@@ -700,31 +839,67 @@ def run_smoke(args, schema, prompt, cap):
                  "re-run with e.g. --max-new-tokens 800.")
 
 
-def run_dry(args, schema, prompt):
+def run_dry(args, schema, prompt, records, layout, terms):
+    print(f"=== SCHEMA === {_schema_tag(schema)} ({schema['source']})")
+    print(f"=== MODALITY === {schema['modality']}")
     print("=== SYSTEM ===\n" + SYSTEM_PROMPT + "\n\n=== PROMPT (same for every image) ===\n" + prompt)
-    files = list_images(args.image_path, None, required=False)
-    print("by split:", dict(collections.Counter(f[1] for f in files)))
-    print("by label:", {schema["labels"].get(k, k): v for k, v in
-                        sorted(collections.Counter(f[3] for f in files).items())})
+    print(f"\n=== DATA === layout={layout}, {len(records)} images")
+    print("by split:", dict(collections.Counter(r.split for r in records)))
+    labels = collections.Counter(r.label for r in records)
+    shown = dict(labels.most_common(25))
+    print("by label:", shown, "(+ more)" if len(labels) > 25 else "")
+    print(f"label-leak guard: checked {len(terms)} class-name terms -> OK")
+
+
+def run_list():
+    print("Schemas (tools/caption_schemas/*.json, or pass your own file):")
+    for name in available_schemas():
+        s = load_schema(name)
+        print(f"  {name:20s} v{s['version']}  {len(s['fields'])} fields  - {s['description'][:90]}")
+    print("\nDataset presets (--dataset):")
+    for name, p in load_presets().items():
+        print(f"  {name:16s} schema={p['schema']:18s} layout={p.get('layout', 'auto'):11s} "
+              f"{p.get('modality', '')}")
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dataset", default="dermamnist", choices=sorted(SCHEMAS))
-    p.add_argument("--image-path", required=True)
-    p.add_argument("--mask-path", default=None, help="optional dir with mask_<file>.png")
-    p.add_argument("--split", default="train", choices=["train", "val", "test"])
-    p.add_argument("--model-id", default="google/medgemma-4b-it",
-                   help="any MedGemma image-text checkpoint, e.g. google/medgemma-1.5-4b-it")
-    p.add_argument("--quantize", action="store_true", help="4-bit NF4 via bitsandbytes")
-    p.add_argument("--batch-size", type=int, default=8)
-    p.add_argument("--max-new-tokens", type=int, default=400)
-    p.add_argument("--retries", type=int, default=2, help="sampled retries for invalid JSON")
-    p.add_argument("--output-dir", default="captions_out")
-    p.add_argument("--seed", type=int, default=0)
+    what = p.add_argument_group("what to describe")
+    what.add_argument("--dataset", default=None,
+                      help="preset name (see --list), e.g. dermamnist, pathmnist, chestx, isic")
+    what.add_argument("--schema", default=None,
+                      help="built-in schema name or path to a schema .json (overrides the preset)")
+    what.add_argument("--modality", default=None,
+                      help="modality text used in the prompt, e.g. 'retinal fundus photograph'")
+    what.add_argument("--label-names", default=None,
+                      help="JSON file mapping label id -> class name (reports + leak guard only)")
+    what.add_argument("--allow-label-terms", action="store_true",
+                      help="run even if a class name appears in the prompt (not recommended)")
+    data = p.add_argument_group("data")
+    data.add_argument("--image-path", default=None, help="dataset root folder")
+    data.add_argument("--layout", default=None,
+                      choices=["auto", "medmnist", "imagefolder", "csv", "flat"])
+    data.add_argument("--csv", default=None, help="manifest for --layout csv")
+    data.add_argument("--csv-columns", default="path,label,split",
+                      help="CSV column names for path[,label][,split]")
+    data.add_argument("--split", default=None,
+                      help="only this split (e.g. train, val, test, base, novel); default all")
+    data.add_argument("--mask-path", default=None, help="optional dir with mask_<file>.png")
+    model = p.add_argument_group("model and output")
+    model.add_argument("--model-id", default="google/medgemma-1.5-4b-it",
+                       help="MedGemma / Gemma 3 image-text checkpoint")
+    model.add_argument("--quantize", action="store_true", help="4-bit NF4 via bitsandbytes")
+    model.add_argument("--batch-size", type=int, default=8)
+    model.add_argument("--max-new-tokens", type=int, default=400)
+    model.add_argument("--retries", type=int, default=2, help="sampled retries for invalid JSON")
+    model.add_argument("--output-dir", default="captions_out")
+    model.add_argument("--run-name", default=None,
+                       help="prefix of output files (default: preset or schema name)")
+    model.add_argument("--seed", type=int, default=0)
     g = p.add_mutually_exclusive_group()
+    g.add_argument("--list", action="store_true", help="list schemas and presets, then exit")
     g.add_argument("--dry-run", action="store_true", help="print prompt and file stats; no model")
     g.add_argument("--sanity-check", type=int, metavar="N", default=0,
                    help="run the real/black/other-image test on N images and exit")
@@ -733,25 +908,67 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+def resolve_config(args):
+    """Merge preset defaults with explicit arguments. Returns (schema, label_names)."""
+    preset = {}
+    if args.dataset:
+        presets = load_presets()
+        if args.dataset not in presets:
+            raise SystemExit(f"Unknown --dataset {args.dataset!r}. Presets: {sorted(presets)} "
+                             "(or use --schema/--modality for any other dataset)")
+        preset = presets[args.dataset]
+    schema_name = args.schema or preset.get("schema")
+    if not schema_name:
+        raise SystemExit("Choose a dataset preset (--dataset) or a schema (--schema). "
+                         "Run with --list to see both.")
+    schema = load_schema(schema_name)
+    modality = args.modality or preset.get("modality")
+    if modality:
+        schema["modality"] = modality
+    label_names = dict(preset.get("label_names", {}))
+    if args.label_names:
+        with open(args.label_names, encoding="utf-8") as fh:
+            label_names.update({str(k): str(v) for k, v in json.load(fh).items()})
+    args.layout = args.layout or preset.get("layout", "auto")
+    args.run_name = args.run_name or args.dataset or schema["name"]
+    return schema, label_names
+
+
 def main(argv=None):
     args = parse_args(argv)
-    schema = SCHEMAS[args.dataset]
+    if args.list:
+        return run_list()
+    schema, label_names = resolve_config(args)
     prompt = build_prompt(schema)
-    assert_no_label_leak(prompt, schema)
+    if not args.image_path and not args.csv:
+        raise SystemExit("--image-path is required (or --csv for --layout csv)")
+
+    all_records, layout = discover_records(args.image_path, args.layout, args.csv,
+                                           args.csv_columns, label_names)
+    records = select_split(all_records, args.split, args.image_path or args.csv, layout)
+
+    terms = leak_terms(label_names, all_records)
+    leaked = find_label_leaks(SYSTEM_PROMPT + "\n" + prompt, terms)
+    if leaked:
+        msg = (f"Class names appear in the prompt: {leaked}. The model would be told the "
+               "label vocabulary. Reword the schema/modality, or pass --allow-label-terms "
+               "if these words are generic visual terms here.")
+        if not args.allow_label_terms:
+            raise SystemExit(msg)
+        print("WARNING: " + msg, flush=True)
 
     if args.dry_run:
-        return run_dry(args, schema, prompt)
+        return run_dry(args, schema, prompt, records, layout, terms)
 
-    list_images(args.image_path, args.split)  # fail fast before the slow model load
-    print(f"Loading {args.model_id} ...", flush=True)
+    print(f"Schema {_schema_tag(schema)}; loading {args.model_id} ...", flush=True)
     cap = Captioner(args.model_id, args.quantize)
     print(f"Model loaded on {cap.model.device}", flush=True)
     if args.smoke_test:
-        return run_smoke(args, schema, prompt, cap)
+        return run_smoke(args, schema, prompt, cap, records)
     if args.sanity_check:
         cap.log_timing = True  # each image = 3 generations (+ retries); show each one
-        return run_sanity(args, schema, prompt, cap)
-    return run_caption(args, schema, prompt, cap)
+        return run_sanity(args, schema, prompt, cap, records)
+    return run_caption(args, schema, prompt, cap, records)
 
 
 if __name__ == "__main__":

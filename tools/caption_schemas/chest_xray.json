@@ -1,0 +1,29 @@
+{
+  "name": "chest_xray",
+  "version": 1,
+  "modality": "chest X-ray (radiograph)",
+  "target": "chest",
+  "description": "Visual findings on chest radiographs (e.g. ChestX-ray14 / BSCD-FSL ChestX, PneumoniaMNIST). Wording deliberately avoids common finding/class names (pneumonia, effusion, mass, nodule, ...) so the label-leak guard passes for those datasets. Not yet validated with a sanity run.",
+  "fields": [
+    {"name": "target_visible", "options": ["yes", "no"]},
+    {"name": "projection", "options": ["frontal", "lateral", "not assessable"]},
+    {"name": "lung_opacity_extent", "options": ["none", "focal", "multifocal", "diffuse"],
+     "note": "areas of the lungs that are whiter than expected"},
+    {"name": "opacity_pattern", "options": ["none", "hazy", "dense homogeneous", "patchy", "linear or reticular", "small round", "large round"]},
+    {"name": "opacity_side", "options": ["none", "image left", "image right", "both sides"],
+     "note": "side as seen in the image"},
+    {"name": "opacity_zones", "type": "list", "options": ["upper", "middle", "lower"],
+     "note": "[] if no opacity"},
+    {"name": "costophrenic_angles", "options": ["sharp", "blunted on one side", "blunted on both sides", "not assessable"]},
+    {"name": "heart_silhouette_width", "options": ["less than half of chest width", "about half of chest width", "more than half of chest width", "not assessable"]},
+    {"name": "lucent_area_without_lung_markings", "options": ["absent", "present"],
+     "note": "a dark area at the lung edge with no vessel markings"},
+    {"name": "devices_or_lines", "options": ["absent", "present"],
+     "note": "tubes, wires, catheters, pacemakers"}
+  ],
+  "synonyms": {
+    "opacity_side": {"left": "image left", "right": "image right", "bilateral": "both sides", "both": "both sides"},
+    "opacity_pattern": {"reticular": "linear or reticular", "linear": "linear or reticular"},
+    "projection": {"pa": "frontal", "ap": "frontal", "posteroanterior": "frontal", "anteroposterior": "frontal"}
+  }
+}

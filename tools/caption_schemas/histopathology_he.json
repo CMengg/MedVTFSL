@@ -1,0 +1,20 @@
+{
+  "name": "histopathology_he",
+  "version": 1,
+  "modality": "H&E-stained histology image patch",
+  "target": "tissue",
+  "description": "Cell and tissue appearance in H&E-stained histology patches (e.g. PathMNIST / NCT-CRC-HE). Not yet validated with a sanity run.",
+  "fields": [
+    {"name": "target_visible", "options": ["yes", "no"]},
+    {"name": "nuclear_density", "options": ["none", "sparse", "moderate", "dense"]},
+    {"name": "nuclear_shape", "options": ["not visible", "small round", "elongated spindle", "large pleomorphic", "mixed"]},
+    {"name": "architecture", "options": ["glandular", "solid sheet", "fibrillar bundles", "large empty vacuoles", "amorphous", "no tissue"]},
+    {"name": "staining", "options": ["pale", "mostly eosinophilic", "mostly basophilic", "mixed"],
+     "note": "eosinophilic = pink, basophilic = purple-blue"},
+    {"name": "extracellular_material", "options": ["absent", "pale blue-gray amorphous", "fragmented necrotic", "collagen fibers"]},
+    {"name": "gland_formation", "options": ["absent", "regular", "irregular"]}
+  ],
+  "synonyms": {
+    "staining": {"pink": "mostly eosinophilic", "purple": "mostly basophilic", "blue": "mostly basophilic"}
+  }
+}

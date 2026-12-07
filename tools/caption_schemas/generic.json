@@ -1,0 +1,25 @@
+{
+  "name": "generic",
+  "version": 1,
+  "modality": "medical image",
+  "target": "tissue, lesion or structure",
+  "description": "Modality-agnostic visual attributes for any medical image. Use it for a new modality before writing a dedicated schema; set the modality text with --modality (or a preset). Coarser than a dedicated schema.",
+  "fields": [
+    {"name": "target_visible", "options": ["yes", "no"]},
+    {"name": "colors", "type": "list",
+     "options": ["black", "dark gray", "mid gray", "light gray", "white", "red", "pink", "purple", "blue", "brown", "yellow", "green"]},
+    {"name": "overall_brightness", "options": ["dark", "medium", "bright", "mixed"]},
+    {"name": "main_structure_shape", "options": ["none", "round or oval", "elongated", "irregular", "multiple small objects", "fills the image"]},
+    {"name": "main_structure_size", "options": ["none", "small", "medium", "large"],
+     "note": "small = under a quarter of the image; large = over half"},
+    {"name": "margins", "options": ["sharp", "smooth", "ill-defined", "irregular", "not assessable"]},
+    {"name": "texture", "options": ["homogeneous", "granular", "fibrous or streaky", "heterogeneous"]},
+    {"name": "location", "options": ["center", "off-center", "diffuse", "not assessable"]},
+    {"name": "internal_features", "type": "list",
+     "options": ["bright spots", "dark spots", "lines or strands", "layered bands", "holes or vacuoles"],
+     "note": "[] if none"}
+  ],
+  "synonyms": {
+    "colors": {"gray": "mid gray", "grey": "mid gray", "dark grey": "dark gray", "light grey": "light gray"}
+  }
+}

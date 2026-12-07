@@ -1,0 +1,16 @@
+{
+  "name": "abdominal_ct",
+  "version": 1,
+  "modality": "abdominal CT slice (grayscale)",
+  "target": "organ or structure",
+  "description": "Appearance of the main structure in a cropped CT slice (e.g. OrganAMNIST/OrganCMNIST/OrganSMNIST). Not yet validated with a sanity run.",
+  "fields": [
+    {"name": "target_visible", "options": ["yes", "no"]},
+    {"name": "position_in_image", "options": ["left", "right", "center", "not assessable"],
+     "note": "position as seen in the image, not patient side"},
+    {"name": "shape", "options": ["round or oval", "elongated", "crescent", "lobulated", "irregular", "not assessable"]},
+    {"name": "margins", "options": ["smooth", "lobulated", "ill-defined", "not assessable"]},
+    {"name": "attenuation", "options": ["air-like dark", "fluid-like", "soft tissue", "bright bone-like", "mixed"]},
+    {"name": "internal_texture", "options": ["homogeneous", "heterogeneous", "contains air", "contains bright cortex"]}
+  ]
+}
