@@ -15,13 +15,18 @@ parser.add_argument('--mixup-switch-prob', type=float, default=0.5)
 parser.add_argument('--mixup-mode', type=str, default='batch')
 parser.add_argument('--smoothing', type=float, default=0.1)
 parser.add_argument('--batch_size', type=int, default=512)
-parser.add_argument('--num_workers', type=int, default='8', choices=[16,8,4,2,1])
-parser.add_argument('--image_size', type=int,default=224) 
+parser.add_argument('--num_workers', type=int, default=8)
+parser.add_argument('--image_size', type=int,default=224)
 parser.add_argument('--ef_epoch', type=int,default=50)
 parser.add_argument('--episode', type=int,default=600)
+parser.add_argument('--eval-way', type=int, default=5, help='ways of the few-shot validation episodes')
+parser.add_argument('--eval-shots', type=str, default='1,5', help='shots of the validation episodes')
+parser.add_argument('--query', type=int, default=15)
+parser.add_argument('--data-root', type=str, default='/dataset',
+                    help='folder containing <dataset>/base|val|novel/<class>/')
 parser.add_argument('--backbone', type=str, default='visformer-t')
 parser.add_argument('--lr', type=float, default=5e-4)
-parser.add_argument('--epoch', type=int,default=800, choices=[800,300]) 
+parser.add_argument('--epoch', type=int,default=800)
 parser.add_argument('--resume', type=str, default='') 
 parser.add_argument('--gpu', default='0') 
 args = parser.parse_args() 
@@ -46,11 +51,9 @@ import utils
 
 def main(args):
     utils.set_seed(args.seed)
-    svname = args.name      
-    if svname is None:
-        svname = '{}'.format(args.backbone)
+    svname = args.name or '{}'.format(args.backbone)
     save_path = os.path.join('./checkpoint', args.dataset, svname)
-    # utils.ensure_path(save_path)       
+    os.makedirs(save_path, exist_ok=True)
     utils.set_log_path(save_path)
     
     writer = SummaryWriter(os.path.join(save_path, 'tensorboard')) 
@@ -73,15 +76,19 @@ def main(args):
     # val_loader
     eval_fs = True #False
     ef_epoch = args.ef_epoch
-    n_way = 5
-    n_shots = [1, 5]
+    n_way = args.eval_way
+    n_shots = [int(s) for s in args.eval_shots.split(',')]
+    n_query = args.query
     fs_loaders = []
     fs_dataset=Datasets(args.dataset,split='val',**args_dict)
+    if len(fs_dataset.dataset.classes) < n_way:
+        raise ValueError(f'validation split has {len(fs_dataset.dataset.classes)} classes; '
+                         f'set --eval-way <= that (e.g. 2 for a 2-class val split)')
     for n_shot in n_shots:
-        episode_sampler = EpisodeSampler(fs_dataset.dataset.targets, 
-                                        args.episode, 
-                                        n_way, 
-                                        n_shot + 15)
+        episode_sampler = EpisodeSampler(fs_dataset.dataset.targets,
+                                        args.episode,
+                                        n_way,
+                                        n_shot + n_query)
         fs_loader = DataLoader(fs_dataset, batch_sampler=episode_sampler, num_workers=args.num_workers)
         fs_loaders.append(fs_loader)
     utils.log('fs dataset: {} (x{}), {}'.format(fs_dataset[0][0].shape, len(fs_dataset),len(fs_dataset.dataset.classes)))
@@ -119,9 +126,8 @@ def main(args):
         start_epoch = 1
     max_epoch = args.epoch
     save_epoch = 100
-    max_va1 = 0.
-    max_va5 = 0.
-    timer_used = utils.Timer() 
+    best_fs = {}  # shot -> best validation accuracy
+    timer_used = utils.Timer()
     timer_epoch = utils.Timer()
     
     
@@ -179,15 +185,15 @@ def main(args):
             model.eval()
             for i,n_shot in enumerate(n_shots):
                 for episode in fs_loaders[i]:
-                    image = episode[0].cuda()  # way * (shot+15)   
-                    labels = torch.arange(n_way).unsqueeze(-1).repeat(1, 15).view(-1).cuda() 
+                    image = episode[0].cuda()  # way * (shot + query)
+                    labels = torch.arange(n_way).unsqueeze(-1).repeat(1, n_query).view(-1).cuda()
                     with torch.no_grad():
                         _, im_features = model(image)
 
-                        im_features = im_features.view(n_way, n_shot + 15, -1) 
+                        im_features = im_features.view(n_way, n_shot + n_query, -1)
                         sup_im_features, que_im_features = im_features[:, :n_shot], im_features[:, n_shot:]
                         sup_im_features = sup_im_features.mean(dim=1)
-                        que_im_features = que_im_features.contiguous().view(n_way * 15, -1)
+                        que_im_features = que_im_features.contiguous().view(n_way * n_query, -1)
                         
                         logits = F.normalize(que_im_features, dim=-1) @ F.normalize(sup_im_features, dim=-1).t()
                         acc = utils.compute_acc(logits, labels)
@@ -229,17 +235,16 @@ def main(args):
             }
         if (save_epoch is not None) and epoch % save_epoch == 0:
             torch.save(checkpoint,os.path.join(save_path, 'epoch-{}.pth'.format(epoch)))
-        if eval_fs and aves['fsa-' + str(1)] > max_va1:
-            max_va1 = aves['fsa-' + '1']
-            torch.save(checkpoint, os.path.join(save_path, 'best-{}shot.pth'.format(1)))
-        if eval_fs and aves['fsa-' + str(5)] > max_va5:
-            max_va5 = aves['fsa-' + '5']
-            torch.save(checkpoint, os.path.join(save_path, 'best-{}shot.pth'.format(5)))
-        if epoch==299 or epoch ==799:
-            log_str='best 1-shot: {} and best 5-shot: {}'.format(max_va1,max_va5)
-            
-           
+        if eval_fs and (epoch % ef_epoch == 0 or epoch == 1):
+            for n_shot in n_shots:
+                acc = aves['fsa-' + str(n_shot)]
+                if acc > best_fs.get(n_shot, 0.):
+                    best_fs[n_shot] = acc
+                    # train.py --init expects this file (or pass its path explicitly)
+                    torch.save(checkpoint, os.path.join(save_path, 'best-{}shot.pth'.format(n_shot)))
         writer.flush()
+    utils.log('best validation accuracy per shot: {}. Use e.g. --init {} in train.py'.format(
+        best_fs, os.path.join(save_path, 'best-{}shot.pth'.format(n_shots[0]))))
 
 if __name__ == '__main__':
     

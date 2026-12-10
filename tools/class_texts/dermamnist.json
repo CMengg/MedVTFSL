@@ -1,0 +1,39 @@
+{
+  "_comment": "Class-level descriptions for DermaMNIST (HAM10000 classes), keyed by the class folder names that tools/prepare_fsl_split.py creates. One vector per class is built by averaging the text embeddings of these sentences (tools/build_semantic.py). Class-level text uses only class names, so it is legitimate for base, val and novel classes alike. Review the wording with a clinician before publishing results.",
+
+  "actinic_keratoses_and_intraepithelial_carcinoma": [
+    "A dermoscopy image of an actinic keratosis or intraepithelial carcinoma on sun-damaged skin.",
+    "The lesion shows a pink to red background with a strawberry-like pattern around hair follicles and white-yellow surface scale.",
+    "Intraepithelial carcinoma often shows clustered dotted or glomerular vessels and a scaly, rough surface."
+  ],
+  "basal_cell_carcinoma": [
+    "A dermoscopy image of a basal cell carcinoma.",
+    "The lesion has sharp branching arborizing vessels on a shiny pink-white background and no pigment network.",
+    "Blue-gray ovoid nests, leaf-like areas, spoke-wheel structures or small ulcerations may be present."
+  ],
+  "benign_keratosis_like_lesions": [
+    "A dermoscopy image of a benign keratosis-like lesion such as a seborrheic keratosis or solar lentigo.",
+    "The lesion is sharply demarcated with a waxy, stuck-on appearance, milia-like cysts and comedo-like openings.",
+    "Fissures and ridges form a brain-like pattern; solar lentigines show light brown color with a moth-eaten border."
+  ],
+  "dermatofibroma": [
+    "A dermoscopy image of a dermatofibroma.",
+    "The lesion shows a central white scar-like patch surrounded by a delicate light brown peripheral pigment network.",
+    "It is small, firm and symmetric with a pink to light brown color."
+  ],
+  "melanoma": [
+    "A dermoscopy image of a melanoma.",
+    "The lesion is asymmetric in color and structure with an atypical pigment network and irregular dots and globules.",
+    "Several colors such as dark brown, black, blue-gray and white may be present, with streaks, a blue-white veil or regression structures."
+  ],
+  "melanocytic_nevi": [
+    "A dermoscopy image of a benign melanocytic nevus.",
+    "The lesion is symmetric with a regular, typical pigment network or regular globules.",
+    "It has one or two uniform shades of brown and a smooth, well-defined border."
+  ],
+  "vascular_lesions": [
+    "A dermoscopy image of a vascular lesion such as a cherry angioma, angiokeratoma or pyogenic granuloma.",
+    "The lesion shows well-demarcated red, purple or blue-black lacunae separated by whitish septa.",
+    "There is no pigment network and the color is dominated by red to purple tones."
+  ]
+}

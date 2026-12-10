@@ -267,7 +267,10 @@ def convert_raw(dataset,x):
 def visualize_dataset(dataset, name, writer, n_samples=16, step=0):
     demo = []
     for i in np.random.choice(len(dataset), n_samples):
-        demo.append(convert_raw(dataset,dataset[i][0]))
+        x = dataset[i][0]
+        # Datasets objects know their own normalisation; the old call compared the
+        # dataset object to the string 'miniImageNet' and always used CIFAR stats.
+        demo.append(dataset.convert_raw(x) if hasattr(dataset, 'convert_raw') else convert_raw(dataset, x))
     writer.add_images('visualize_' + name, torch.stack(demo), global_step=step)
     writer.flush()
 

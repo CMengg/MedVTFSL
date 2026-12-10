@@ -27,7 +27,7 @@ def build_transform(image_size):
 class Datasets(Dataset):
     def __init__(self, root_path, split='train', **args):
         dataset_name=root_path
-        DATASET_DIR ='/dataset/'+root_path
+        DATASET_DIR = osp.join(args.get('data_root') or '/dataset', root_path)
         
         if split == 'train':
             THE_PATH = osp.join(DATASET_DIR, 'base')
